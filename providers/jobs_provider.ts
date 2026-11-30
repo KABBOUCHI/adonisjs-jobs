@@ -4,13 +4,59 @@ import { fileURLToPath } from 'node:url'
 import { basename, extname, relative } from 'node:path'
 import { Job, defineConfig } from '../index.js'
 import { RouteGroup } from '@adonisjs/core/http'
-import { resolveHTTPResponse } from '@trpc/server/http'
-import { Context, appRouter } from '@queuedash/api'
+import { fetchRequestHandler } from '@trpc/server/adapters/fetch'
+import { Context, appRouter, rejectNonJsonPost } from '@queuedash/api'
 import { Queue as BullmqQueue } from 'bullmq'
 import { Dispatcher } from '../src/dispatcher.js'
 import ClosureJob from '../src/jobs/closure_job.js'
 
 const JS_MODULES = ['.js', '.cjs', '.mjs']
+
+/**
+ * Must match the @queuedash/api version in package.json: the client calls
+ * that version's tRPC API.
+ */
+const QUEUEDASH_VERSION = '4.2.1'
+
+const dashboardHtml = (baseUrl: string) => {
+  const initialState = JSON.stringify({ apiUrl: `${baseUrl}/trpc`, basename: baseUrl })
+    .replaceAll('<', '\\u003c')
+    .replaceAll('>', '\\u003e')
+    .replaceAll('&', '\\u0026')
+
+  return /* HTML */ `<!doctype html>
+    <html lang="en">
+      <head>
+        <meta charset="UTF-8" />
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <style>
+          html,
+          body {
+            margin: 0;
+            min-height: 100%;
+          }
+          #root {
+            min-height: 100vh;
+          }
+        </style>
+        <title>QueueDash App</title>
+      </head>
+      <body>
+        <div id="root"></div>
+        <script>
+          window.__INITIAL_STATE__ = ${initialState}
+        </script>
+        <link
+          rel="stylesheet"
+          href="https://unpkg.com/@queuedash/ui@${QUEUEDASH_VERSION}/dist/styles.css"
+        />
+        <script
+          type="module"
+          src="https://unpkg.com/@queuedash/client@${QUEUEDASH_VERSION}/dist/main.mjs"
+        ></script>
+      </body>
+    </html>`
+}
 
 export default class JobsProvider {
   constructor(protected app: ApplicationService) {}
@@ -87,102 +133,58 @@ export default class JobsProvider {
       baseUrl = baseUrl.startsWith('/') ? baseUrl : '/' + baseUrl
       baseUrl = baseUrl.replace(/\/$/, '')
 
+      // One context for the dashboard's lifetime: @queuedash/api caches its
+      // queue registry per context object.
+      const ctx: Context = {
+        queues: Object.keys(queues).map((displayName) => ({
+          queue: queues[displayName],
+          displayName,
+          type: 'bullmq' as const,
+        })),
+      }
+
       return router.group(() => {
         router.get(baseUrl, async ({ response }) => {
           response.header('Content-Type', 'text/html')
 
-          return /* HTML */ ` <!doctype html>
-            <html lang="en">
-              <head>
-                <meta charset="UTF-8" />
-                <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-                <title>QueueDash App</title>
-              </head>
-              <body>
-                <div id="root"></div>
-                <script>
-                  window.__INITIAL_STATE__ = {
-                    apiUrl: '${baseUrl}/trpc',
-                    basename: '${baseUrl}',
-                  }
-                </script>
-                <link
-                  rel="stylesheet"
-                  href="https://unpkg.com/@queuedash/ui@2.0.5/dist/styles.css"
-                />
-                <script
-                  type="module"
-                  src="https://unpkg.com/@queuedash/client@2.0.5/dist/main.mjs"
-                ></script>
-              </body>
-            </html>`
+          return dashboardHtml(baseUrl)
         })
 
         router.any(`${baseUrl}/trpc/*`, async ({ request, response }) => {
-          const path = request.url().split('/trpc/')[1]
           const url = new URL(request.completeUrl(true))
-
-          const { body, status, headers } = await resolveHTTPResponse({
-            createContext: async () => ({
-              queues: Object.keys(queues).reduce(
-                (acc, displayName) => {
-                  acc.push({
-                    queue: queues[displayName],
-                    displayName,
-                    type: 'bullmq' as const,
-                  })
-
-                  return acc
-                },
-                [] as Context['queues']
-              ),
-            }),
-            router: appRouter,
-            path,
-            req: {
-              query: url.searchParams,
-              method: request.method(),
-              headers: request.headers(),
-              body: request.body(),
-            },
-          })
-          if (headers) {
-            Object.keys(headers).forEach((key) => {
-              const value = headers[key]
-              if (value) response.header(key, value)
-            })
+          const headers = new Headers()
+          for (const [key, value] of Object.entries(request.headers())) {
+            if (Array.isArray(value)) value.forEach((item) => headers.append(key, item))
+            else if (value !== undefined) headers.set(key, value)
           }
-          response.status(status)
-          response.send(body)
+
+          const method = request.method()
+          const req = new Request(url, {
+            method,
+            headers,
+            // The bodyparser has already read the request stream; tRPC parses
+            // the raw JSON it kept.
+            body: method === 'GET' || method === 'HEAD' ? undefined : (request.raw() ?? undefined),
+          })
+
+          const res =
+            rejectNonJsonPost(req) ??
+            (await fetchRequestHandler({
+              endpoint: url.pathname.split('/trpc/')[0] + '/trpc',
+              router: appRouter,
+              req,
+              createContext: () => ctx,
+            }))
+
+          res.headers.forEach((value, key) => response.header(key, value))
+          response.status(res.status)
+          response.send(await res.text())
         })
 
         router.get(`${baseUrl}/*`, async ({ response }) => {
           response.header('Content-Type', 'text/html')
-          return /* HTML */ `<!doctype html>
-            <html lang="en">
-              <head>
-                <meta charset="UTF-8" />
-                <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-                <title>QueueDash App</title>
-              </head>
-              <body>
-                <div id="root"></div>
-                <script>
-                  window.__INITIAL_STATE__ = {
-                    apiUrl: '${baseUrl}/trpc',
-                    basename: '${baseUrl}',
-                  }
-                </script>
-                <link
-                  rel="stylesheet"
-                  href="https://unpkg.com/@queuedash/ui@2.0.5/dist/styles.css"
-                />
-                <script
-                  type="module"
-                  src="https://unpkg.com/@queuedash/client@2.0.5/dist/main.mjs"
-                ></script>
-              </body>
-            </html>`
+
+          return dashboardHtml(baseUrl)
         })
       })
     }
